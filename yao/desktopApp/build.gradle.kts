@@ -77,6 +77,8 @@ compose.desktop {
             }
             macOS {
                 bundleID = "com.yao.desktop"
+                // CI 验证用：macOS jpackage 不接受 0 开头版本号
+                packageVersion = "1.30.0"
                 appCategory = "public.app-category.utilities"
                 // 运行时系统组件（可选，缺失/未授权时应用内显式提示）：
                 // security（Keychain）、osascript（辅助功能）、screencapture（截图）
