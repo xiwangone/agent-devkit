@@ -1,0 +1,35 @@
+name: build-yao-mac
+# Yao 桌面版 macOS 编译+测试+打包验证
+on:
+  push:
+    branches: [yao-mac-ci]
+  workflow_dispatch:
+
+jobs:
+  build-mac:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: yao
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Compile
+        run: ./gradlew :desktopApp:compileKotlinJvm --no-daemon
+      - name: Test
+        run: ./gradlew :desktopApp:jvmTest --no-daemon
+      - name: Package Dmg
+        if: always()
+        run: ./gradlew :desktopApp:packageDmg --no-daemon
+      - name: Upload Dmg
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yao-mac-dmg
+          path: yao/desktopApp/build/compose/binaries/main/dmg/*.dmg
+          if-no-files-found: ignore
+          retention-days: 30

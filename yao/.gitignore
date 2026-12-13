@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+**/build/
+*.iml
+.idea/
+# 凭证永不入库：密钥文件通过 YAO_API_KEY_FILE 环境变量引用
+.secrets/
+*.key
+local.properties

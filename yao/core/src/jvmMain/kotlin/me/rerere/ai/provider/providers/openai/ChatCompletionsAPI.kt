@@ -1,0 +1,1054 @@
+package me.rerere.ai.provider.providers.openai
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.onFailure
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonArrayBuilder
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.Modality
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.stream.SseEvent
+import me.rerere.ai.provider.providers.PartGroup
+import me.rerere.ai.provider.providers.groupPartsByToolBoundary
+import me.rerere.ai.registry.ModelRegistry
+import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.GoogleThoughtMetadata
+import me.rerere.ai.ui.OpenRouterReasoningMetadata
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.util.HttpException
+import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.ProviderKeyRefs
+import me.rerere.ai.util.configureReferHeaders
+import me.rerere.ai.util.configureSessionHeaders
+import me.rerere.ai.util.OMITTED_HISTORY_IMAGE_PLACEHOLDER
+import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.retainedHistoryImages
+import me.rerere.ai.util.errorAsHttpException
+import me.rerere.ai.util.json
+import me.rerere.ai.util.logSafeMessage
+import me.rerere.ai.util.mergeCustomBody
+import me.rerere.ai.util.parseErrorDetail
+import me.rerere.ai.util.redactSecrets
+import me.rerere.ai.util.retryAfterMs
+import me.rerere.ai.util.stringSafe
+import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.common.android.Logging
+import me.rerere.common.http.await
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import okhttp3.sse.EventSources
+import me.rerere.common.log.AppLogger
+import me.rerere.common.log.SamplingGate
+
+private const val TAG = "ChatCompletionsAPI"
+
+// Same wording toToolResultContent() already uses when downgrading a tool-result image to
+// text for a model without image input support; reused here for consistency.
+private const val IMAGE_UNSUPPORTED_PLACEHOLDER =
+    "[Image output omitted: current model does not support image input]"
+
+class ChatCompletionsAPI(
+    private val client: OkHttpClient,
+    private val keyRoulette: KeyRoulette
+) : OpenAIImpl {
+    override suspend fun generateText(
+        providerSetting: ProviderSetting.OpenAI,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+    ): TextGenerationResult = withContext(Dispatchers.IO) {
+        val baseUrl = ProviderKeyRefs.expand(providerSetting.baseUrl)
+        val requestBody =
+            buildChatCompletionRequest(
+                messages = messages,
+                params = params,
+                providerSetting = providerSetting
+            )
+
+        val request = Request.Builder()
+            .url("${baseUrl}${providerSetting.chatCompletionsPath}")
+            .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
+            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .addHeader("Authorization", "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}")
+            .configureReferHeaders(baseUrl)
+            .configureSessionHeaders(baseUrl, params.sessionId)
+            .build()
+
+        if (Logging.isDebugLoggingEnabled()) {
+            AppLogger.i(TAG, "generateText: ${json.encodeToString(redactSecrets(requestBody))}")
+        }
+
+        val response = client.newCall(request).await()
+        val bodyStr = response.body.string()
+        if (!response.isSuccessful) {
+            throw response.errorAsHttpException(bodyStr)
+        }
+        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+        // 从 JsonObject 中提取必要的信息
+        val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
+        val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+        val choice = (bodyJson["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: error("choices is null")
+
+        val message = choice["message"]?.jsonObject ?: throw Exception("message is null")
+        val finishReason = choice["finish_reason"]
+            ?.jsonPrimitive
+            ?.content
+            ?: "unknown"
+        val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
+
+        TextGenerationResult(
+            id = id,
+            model = model,
+            message = parseMessage(message),
+            finishReason = finishReason,
+            usage = usage
+        )
+    }
+
+    override suspend fun streamText(
+        providerSetting: ProviderSetting.OpenAI,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+    ): Flow<StreamChunk> = callbackFlow {
+        val baseUrl = ProviderKeyRefs.expand(providerSetting.baseUrl)
+        val requestBody = buildChatCompletionRequest(
+            messages = messages,
+            params = params,
+            providerSetting = providerSetting,
+            stream = true,
+        )
+
+        val request = Request.Builder()
+            .url("${baseUrl}${providerSetting.chatCompletionsPath}")
+            .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
+            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .addHeader("Authorization", "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}")
+            .addHeader("Content-Type", "application/json")
+            .configureReferHeaders(baseUrl)
+            .configureSessionHeaders(baseUrl, params.sessionId)
+            .build()
+
+        if (Logging.isDebugLoggingEnabled()) {
+            AppLogger.i(TAG, "streamText: ${json.encodeToString(redactSecrets(requestBody))}")
+        }
+
+        val decoder = ChatCompletionsStreamDecoder()
+
+        // 诊断：区分「本地主动取消」与「网络/服务端断流」。okhttp 官方 EventSource 拿不到
+        // Call.isCanceled()，只能自己记：terminalReached 在 onClosed/onFailure 到达时置位，
+        // awaitClose 只在「未到终态」时置 localCanceled —— 否则正常收流结束后 channel 关闭
+        // 也会被误记成用户取消。用数组容器，避免为诊断引入额外依赖。
+        val terminalReached = BooleanArray(1)
+        val localCanceled = BooleanArray(1)
+        val lastEventAtMs = LongArray(1)
+
+        fun sendChunks(chunks: Iterable<StreamChunk>) {
+            chunks.forEach { chunk ->
+                trySend(chunk).onFailure { e ->
+                    AppLogger.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                }
+            }
+        }
+
+        // 采样门：每个事件流一个，首条必记、其后每 100 条记 1 条。
+        val eventSampling = SamplingGate(100)
+
+        val listener = object : EventSourceListener() {
+            override fun onEvent(
+                eventSource: EventSource,
+                id: String?,
+                type: String?,
+                data: String
+            ) {
+                lastEventAtMs[0] = System.currentTimeMillis()
+                // SSE event payloads carry model output / tool arguments / thinking
+                // verbatim: only log the full text on debug builds; release builds
+                // get length only so no user content reaches logcat.
+                // Release 下每事件 1 条摘要行仍太多（一次长回答几百上千条）：采样
+                // 只记首条与每 100 条 1 条，debug 全量记。
+                if (Logging.isDebugLoggingEnabled()) {
+                    AppLogger.d(TAG) { "onEvent: $data" }
+                } else if (eventSampling.shouldLog()) {
+                    AppLogger.d(TAG) { "onEvent: len=${data.length}" }
+                }
+                try {
+                    val result = decoder.accept(SseEvent(id = id, event = type, data = data))
+                    sendChunks(result.chunks)
+                    if (result.completed) close()
+                } catch (e: HttpException) {
+                    close(e)
+                } catch (e: Throwable) {
+                    // A single malformed/unparseable line must not escape this
+                    // callback: an uncaught exception here propagates through
+                    // OkHttp's SSE reader and aborts the whole stream instead of
+                    // just skipping this one line.
+                    AppLogger.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
+                }
+            }
+
+            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                var exception = t
+                var bodyParseFailed = false
+
+                terminalReached[0] = true
+                val sinceLastEventMs =
+                    lastEventAtMs[0].takeIf { it > 0L }?.let { System.currentTimeMillis() - it } ?: -1L
+
+                val bodyRaw = response?.body?.stringSafe()
+                try {
+                    if (!bodyRaw.isNullOrBlank()) {
+                        val bodyElement = Json.parseToJsonElement(bodyRaw)
+                        // 错误体只在 debug 下记全文：release 下它可能含全量错误体。
+                        if (Logging.isDebugLoggingEnabled()) {
+                            AppLogger.d(TAG) { "onFailure: error body $bodyElement" }
+                        }
+                        exception = bodyElement.parseErrorDetail(response?.code, response?.retryAfterMs())
+                    }
+                } catch (e: Throwable) {
+                    // 解析失败时不记 body 原文：只在汇总行里留一句；exception 沿用
+                    // 原有语义（解析异常本身成为流失败原因）。
+                    bodyParseFailed = true
+                    exception = e
+                } finally {
+                    // 一次流失败只留 1 条：HTTP 状态 + 最终异常摘要（保留 localCanceled
+                    // 与 sinceLastEventMs 两个诊断字段）。汇总行必须在 close() 之前
+                    // 落盘：close 会唤醒收集端，写在它之后汇总行可能晚于流终止到达。
+                    AppLogger.e(
+                        TAG,
+                        "onFailure: HTTP ${response?.code ?: "?"}: " +
+                            "${exception?.logSafeMessage() ?: "Stream failed"} " +
+                            "localCanceled=${localCanceled[0]} sinceLastEventMs=$sinceLastEventMs" +
+                            if (bodyParseFailed) " (error body unparseable)" else "",
+                        exception,
+                    )
+                    // No throwable and no error body: still fail the flow instead of
+                    // closing it normally, otherwise the failure looks like completion.
+                    close(exception ?: Exception("Stream failed"))
+                }
+            }
+
+            override fun onClosed(eventSource: EventSource) {
+                terminalReached[0] = true
+                sendChunks(decoder.onClosed())
+                close()
+            }
+        }
+
+        val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
+
+        awaitClose {
+            // 未到终态就关 channel = 本侧主动掐流（用户停止 / 协程取消 / 超时）
+            if (!terminalReached[0]) localCanceled[0] = true
+            AppLogger.d(TAG) { "[awaitClose] 关闭eventSource localCanceled=${localCanceled[0]}" }
+            eventSource.cancel()
+        }
+        // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
+
+    private fun buildChatCompletionRequest(
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        providerSetting: ProviderSetting.OpenAI,
+        stream: Boolean = false,
+    ): JsonObject {
+        val baseUrl = ProviderKeyRefs.expand(providerSetting.baseUrl)
+        val host = baseUrl.toHttpUrlOrNull()?.host
+        val isOpenRouter = host == "openrouter.ai"
+        // OpenRouter prompt caching: add per-block cache_control breakpoints for every model.
+        // Anthropic/Gemini/Qwen need them explicitly; providers that cache automatically
+        // (OpenAI/DeepSeek/Grok/MiniMax) have the field stripped by OpenRouter. So this is safe
+        // for any model and, unlike top-level cache_control, never pins routing to one upstream.
+        val openRouterCache = isOpenRouter && providerSetting.promptCaching
+        // DeepSeek thinking 模式要求：携带 tool_calls 的 assistant 消息在后续请求里必须带
+        // reasoning_content（模型本轮没思考也要传空串），缺失会 400
+        // "The `reasoning_content` in the thinking mode must be passed back to the API"。
+        // 按 modelId 判定（覆盖官方与各代理的前缀写法），不只看 host。
+        val fillEmptyReasoningForDeepSeek = "deepseek" in params.model.modelId.lowercase()
+        val messagesArray = buildMessages(
+            messages = messages,
+            includeHistoryReasoning = providerSetting.includeHistoryReasoning,
+            openRouterCache = openRouterCache,
+            reasoningReplayFormat = when (host) {
+                "openrouter.ai" -> ReasoningReplayFormat.OPENROUTER_DETAILS
+                "api.mistral.ai" -> ReasoningReplayFormat.MISTRAL_THINKING_CHUNK
+                else -> ReasoningReplayFormat.REASONING_CONTENT
+            },
+            supportInputModalities = params.model.inputModalities,
+            fillEmptyReasoningForDeepSeek = fillEmptyReasoningForDeepSeek,
+        ).let {
+            if (openRouterCache) insertOpenRouterCacheControl(it) else it
+        }
+        return buildJsonObject {
+            put("model", params.model.modelId)
+            put("messages", messagesArray)
+
+            if (isModelAllowTemperature(params.model)) {
+                if (params.temperature != null) put("temperature", params.temperature)
+                if (params.topP != null) put("top_p", params.topP)
+            }
+            if (params.frequencyPenalty != null) put("frequency_penalty", params.frequencyPenalty)
+            if (params.presencePenalty != null) put("presence_penalty", params.presencePenalty)
+            if (params.maxTokens != null) put("max_tokens", params.maxTokens)
+
+            put("stream", stream)
+            if (stream) {
+                if (host != "api.mistral.ai") { // mistral 不支持 stream_options
+                    put("stream_options", buildJsonObject {
+                        put("include_usage", true)
+                    })
+                }
+            }
+
+            // open router适配
+            if(isOpenRouter) {
+                // Sticky-routing / cache-affinity key. OpenRouter routes every request
+                // carrying the same session_id to the same upstream provider (10-minute
+                // sticky window), so a conversation keeps hitting a warm prompt cache
+                // instead of being re-routed to a cold one. Without this OpenRouter falls
+                // back to hashing the opening messages, which is weaker.
+                params.sessionId?.let { put("session_id", it) }
+                // Ask OpenRouter to report the real generation cost in the usage object
+                // (surfaced per-message in the UI). Works for both streamed and non-streamed.
+                put("usage", buildJsonObject {
+                    put("include", true)
+                })
+                if(params.model.outputModalities.contains(Modality.IMAGE)) {
+                    put("modalities", buildJsonArray {
+                        add("image")
+                        add("text")
+                    })
+                }
+                // Provider routing preferences (sort/order/only/ignore/max_price/...).
+                // Forces require_parameters when the request carries tools so a provider
+                // that can't do tool-calling isn't picked and silently drops them.
+                val hasTools = params.model.abilities.contains(ModelAbility.TOOL) && params.tools.isNotEmpty()
+                buildProviderObject(providerSetting.routing, hasToolsOrSchema = hasTools)?.let {
+                    put("provider", it)
+                }
+                // Fallback models: tried in order when the primary `model` is down,
+                // rate-limited, or refuses on moderation.
+                buildFallbackModelsArray(params.model.modelId, providerSetting.routing)?.let {
+                    put("models", it)
+                }
+            }
+
+            if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                val level = params.reasoningLevel
+                when (host) {
+                    "openrouter.ai" -> {
+                        // https://openrouter.ai/docs/use-cases/reasoning-tokens
+                        put("reasoning", buildJsonObject {
+                            when (level) {
+                                ReasoningLevel.OFF -> put("effort", "none")
+                                ReasoningLevel.AUTO -> put("enabled", true)
+                                else -> put("effort", level.effort)
+                            }
+                        })
+                    }
+
+                    "dashscope.aliyuncs.com" -> {
+                        // 阿里云百炼
+                        // https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions
+                        if (level.shouldSendEffort) {
+                            put("reasoning_effort", level.effort)
+                        }
+                    }
+
+                    "ark.cn-beijing.volces.com" -> {
+                        // 豆包 (火山)
+                        put("thinking", buildJsonObject {
+                            put("type", if (!level.isEnabled) "disabled" else "enabled")
+                        })
+                    }
+
+                    "api.mistral.ai" -> {
+                        // Mistral 不支持
+                    }
+
+                    "chat.intern-ai.org.cn" -> {
+                        // 书生
+                        // https://internlm.intern-ai.org.cn/api/document?lang=zh
+                        put("thinking_mode", level.isEnabled)
+                    }
+
+                    "api.siliconflow.cn" -> {
+                        // https://docs.siliconflow.cn/cn/userguide/capabilities/reasoning#3-1-api-%E5%8F%82%E6%95%B0
+                        val modelId = params.model.modelId
+                        val siliconflowThinkingModels = setOf(
+                            "Pro/moonshotai/Kimi-K2.5",
+                            "Pro/zai-org/GLM-5",
+                            "Pro/zai-org/GLM-5.1",
+                            "Pro/zai-org/GLM-4.7",
+                            "deepseek-ai/DeepSeek-V3.2",
+                            "Pro/deepseek-ai/DeepSeek-V3.2",
+                            "Qwen/Qwen3.5-397B-A17B",
+                            "Qwen/Qwen3.5-122B-A10B",
+                            "Qwen/Qwen3.5-35B-A3B",
+                            "Qwen/Qwen3.5-27B",
+                            "Qwen/Qwen3.5-9B",
+                            "Qwen/Qwen3.5-4B",
+                            "zai-org/GLM-4.6",
+                            "Qwen/Qwen3-8B",
+                            "Qwen/Qwen3-14B",
+                            "Qwen/Qwen3-32B",
+                            "Qwen/Qwen3-30B-A3B",
+                            "tencent/Hunyuan-A13B-Instruct",
+                            "zai-org/GLM-4.5V",
+                            "deepseek-ai/DeepSeek-V3.1-Terminus",
+                            "Pro/deepseek-ai/DeepSeek-V3.1-Terminus",
+                            "deepseek-ai/DeepSeek-V4-Flash",
+                            "Pro/deepseek-ai/DeepSeek-V4-Flash",
+                            "deepseek-ai/DeepSeek-V4-Pro",
+                            "Pro/deepseek-ai/DeepSeek-V4-Pro",
+                        )
+                        if (modelId in siliconflowThinkingModels) {
+                            put("enable_thinking", level.isEnabled)
+                        }
+                    }
+
+                    "aiping.cn" -> {
+                        put("enable_thinking", level.isEnabled)
+                    }
+
+                    "open.bigmodel.cn" -> {
+                        put("thinking", buildJsonObject {
+                            put("type", if (!level.isEnabled) "disabled" else "enabled")
+                        })
+                    }
+
+                    "api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com" -> {
+                        // 小米 MiMo
+                        // https://mimo.mi.com/docs/zh-CN/api/chat/openai-api
+                        put("thinking", buildJsonObject {
+                            put("type", if (!level.isEnabled) "disabled" else "enabled")
+                        })
+                    }
+
+                    "api.moonshot.cn" -> {
+                        put("thinking", buildJsonObject {
+                            put("type", if (!level.isEnabled) "disabled" else "enabled")
+                            // K2.6 的 thinking.keep 默认为 null（忽略历史思考），思考开启时
+                            // 需显式传 "all" 才是保留式思考；文档推荐与 enabled 搭配（#1586）
+                            if (level.isEnabled && ModelRegistry.KIMI_K2_6.match(params.model.modelId)) {
+                                put("keep", "all")
+                            }
+                        })
+                    }
+
+                    "api.deepseek.com" -> {
+                        put("thinking", buildJsonObject {
+                            put("type", if (!level.isEnabled) "disabled" else "enabled")
+                        })
+                        if (level.shouldSendEffort) {
+                            val effort = when (level) {
+                                ReasoningLevel.MEDIUM, ReasoningLevel.HIGH -> "high"
+                                ReasoningLevel.MAX, ReasoningLevel.XHIGH -> "max"
+                                else -> level.effort
+                            }
+                            put("reasoning_effort", effort)
+                        }
+                    }
+
+                    "integrate.api.nvidia.com" -> {
+                        if ("deepseek-v4" in params.model.modelId.lowercase()) {
+                            if (level.shouldSendEffort) {
+                                val effort = when (level) {
+                                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "max"
+                                    ReasoningLevel.OFF -> "none"
+                                    else -> "high"
+                                }
+                                put("reasoning_effort", effort)
+                            }
+                        } else {
+                            if (level.shouldSendEffort) {
+                                put("reasoning_effort", if (level.effort == "none") "low" else level.effort)
+                            }
+                        }
+                    }
+
+                    "opencode.ai" -> {
+                        if (level.shouldSendEffort) {
+                            put("reasoning_effort", level.effort)
+                        }
+                    }
+
+                    else -> {
+                        if (level.shouldSendEffort) {
+                            put("reasoning_effort", level.effort)
+                        }
+                    }
+                }
+            }
+
+            if (params.model.abilities.contains(ModelAbility.TOOL) && params.tools.isNotEmpty()) {
+                putJsonArray("tools") {
+                    params.tools.forEach { tool ->
+                        add(buildJsonObject {
+                            put("type", "function")
+                            put("function", buildJsonObject {
+                                put("name", tool.name)
+                                put("description", tool.description)
+                                put(
+                                    "parameters",
+                                    json.encodeToJsonElement(
+                                        tool.parameters()
+                                            ?: InputSchema.Obj(properties = JsonObject(emptyMap()))
+                                    )
+                                )
+                            })
+                        })
+                    }
+                }
+            }
+        }.mergeCustomBody(params.customBody)
+    }
+
+    // Mirrors the native ClaudeProvider's breakpoint placement, but in OpenAI message
+    // shape: mark the static system prefix and the cacheable conversation prefix (the
+    // second-to-last user turn). Two of OpenRouter's four allowed breakpoints.
+    private fun insertOpenRouterCacheControl(messages: JsonArray): JsonArray {
+        val systemIndex = messages.indexOfLast {
+            it.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "system"
+        }
+        val userIndices = messages.mapIndexedNotNull { index, msg ->
+            if (msg.jsonObject["role"]?.jsonPrimitive?.contentOrNull == "user") index else null
+        }
+        val userTarget = if (userIndices.size >= 2) userIndices[userIndices.size - 2] else -1
+
+        if (systemIndex < 0 && userTarget < 0) return messages
+
+        return JsonArray(messages.mapIndexed { index, msg ->
+            when (index) {
+                // System: breakpoint on the FIRST (stable) block so the volatile block
+                // (memory / recent chats) after it does not invalidate the cached prefix.
+                systemIndex -> msg.jsonObject.withCacheControlOnFirstBlock()
+                userTarget -> msg.jsonObject.withCacheControlOnLastBlock()
+                else -> msg
+            }
+        })
+    }
+
+    private fun JsonObject.withCacheControlOnFirstBlock(): JsonObject {
+        val ephemeral = buildJsonObject { put("type", "ephemeral") }
+        val newContent: JsonArray = when (val content = this["content"]) {
+            is JsonPrimitive -> buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", content.contentOrNull ?: "")
+                    put("cache_control", ephemeral)
+                })
+            }
+
+            is JsonArray -> {
+                if (content.isEmpty()) return this
+                JsonArray(content.mapIndexed { idx, block ->
+                    if (idx == 0 && block is JsonObject) {
+                        JsonObject(block + ("cache_control" to ephemeral))
+                    } else block
+                })
+            }
+
+            else -> return this
+        }
+        return JsonObject(this + ("content" to newContent))
+    }
+
+    // Attach cache_control to the last content block, promoting a plain-string content
+    // to the array form that can carry the field.
+    private fun JsonObject.withCacheControlOnLastBlock(): JsonObject {
+        val ephemeral = buildJsonObject { put("type", "ephemeral") }
+        val newContent: JsonArray = when (val content = this["content"]) {
+            is JsonPrimitive -> buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", content.contentOrNull ?: "")
+                    put("cache_control", ephemeral)
+                })
+            }
+
+            is JsonArray -> {
+                if (content.isEmpty()) return this
+                JsonArray(content.mapIndexed { idx, block ->
+                    if (idx == content.lastIndex && block is JsonObject) {
+                        JsonObject(block + ("cache_control" to ephemeral))
+                    } else block
+                })
+            }
+
+            else -> return this
+        }
+        return JsonObject(this + ("content" to newContent))
+    }
+
+    private fun isModelAllowTemperature(model: Model): Boolean {
+        val isMoonshotRestricted = ModelRegistry.KIMI_K2_5.match(model.modelId) ||
+                ModelRegistry.KIMI_K2_6.match(model.modelId) ||
+                ModelRegistry.KIMI_K3.match(model.modelId) ||
+                ModelRegistry.KIMI_K3_ALIAS.match(model.modelId)
+        return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) && 
+               !ModelRegistry.GPT_5.match(model.modelId) && 
+               !isMoonshotRestricted
+    }
+
+    private fun buildMessages(
+        messages: List<UIMessage>,
+        includeHistoryReasoning: Boolean = true,
+        openRouterCache: Boolean = false,
+        reasoningReplayFormat: ReasoningReplayFormat = ReasoningReplayFormat.REASONING_CONTENT,
+        // 默认与 Model.kt / 模型目录的保守口径保持一致（只 TEXT）：未知能力时不臆测支持图片。
+        // 实际调用点都会显式传入 `params.model.inputModalities`，这里只是未被依赖的兜底值。
+        supportInputModalities: List<Modality> = listOf(Modality.TEXT),
+        fillEmptyReasoningForDeepSeek: Boolean = false,
+    ) = buildJsonArray {
+        val filteredMessages = messages.filter { it.isValidToUpload() }
+        val retainedImages = retainedHistoryImages(filteredMessages)
+
+        filteredMessages.forEach { message ->
+            if (message.role == MessageRole.ASSISTANT) {
+                addAssistantMessages(
+                    message = message,
+                    includeReasoning = includeHistoryReasoning,
+                    reasoningReplayFormat = reasoningReplayFormat,
+                    supportInputModalities = supportInputModalities,
+                    fillEmptyReasoningForDeepSeek = fillEmptyReasoningForDeepSeek,
+                    retainedImages = retainedImages,
+                )
+            } else {
+                addNonAssistantMessage(
+                    message,
+                    openRouterCache = openRouterCache,
+                    supportInputModalities = supportInputModalities,
+                    retainedImages = retainedImages,
+                )
+            }
+        }
+    }
+
+    private fun JsonArrayBuilder.addAssistantMessages(
+        message: UIMessage,
+        includeReasoning: Boolean,
+        reasoningReplayFormat: ReasoningReplayFormat,
+        supportInputModalities: List<Modality>,
+        fillEmptyReasoningForDeepSeek: Boolean = false,
+        retainedImages: Set<UIMessagePart.Image>,
+    ) {
+        val groups = groupPartsByToolBoundary(message.parts)
+        val contentBuffer = mutableListOf<UIMessagePart>()
+        var reasoningPart: UIMessagePart.Reasoning? = null
+
+        for (group in groups) {
+            when (group) {
+                is PartGroup.Content -> {
+                    // 从当前 group 中提取 reasoning（保持顺序）
+                    extractGroupReasoning(group.parts, includeReasoning)?.let { reasoningPart = it }
+                    group.parts
+                        .filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
+                        .forEach { contentBuffer.add(it) }
+                }
+
+                is PartGroup.Tools -> {
+                    // 输出 assistant 消息（包含累积的内容 + tool_calls）
+                    buildAssistantMessageJson(
+                        contentParts = contentBuffer,
+                        tools = group.tools,
+                        reasoningPart = reasoningPart,
+                        supportInputModalities = supportInputModalities,
+                        reasoningReplayFormat = reasoningReplayFormat,
+                        fillEmptyReasoningForDeepSeek = fillEmptyReasoningForDeepSeek,
+                        retainedImages = retainedImages,
+                    )?.let { assistantMessage ->
+                        add(assistantMessage)
+                    }
+                    contentBuffer.clear()
+                    reasoningPart = null // 清空，下一个 group 可能有新的 reasoning
+
+                    addToolResultMessages(group.tools, supportInputModalities, retainedImages)
+                }
+            }
+        }
+
+        // 输出剩余内容
+        if (contentBuffer.isNotEmpty() || reasoningPart != null) {
+            buildAssistantMessageJson(
+                contentParts = contentBuffer,
+                tools = emptyList(),
+                reasoningPart = reasoningPart,
+                supportInputModalities = supportInputModalities,
+                reasoningReplayFormat = reasoningReplayFormat,
+                fillEmptyReasoningForDeepSeek = fillEmptyReasoningForDeepSeek,
+                retainedImages = retainedImages,
+            )?.let { assistantMessage ->
+                add(assistantMessage)
+            }
+        }
+    }
+
+    // 从 group 中提取首个 reasoning part（保持顺序）；从 addAssistantMessages 抽出以降低嵌套深度。
+    private fun extractGroupReasoning(
+        parts: List<UIMessagePart>,
+        includeReasoning: Boolean,
+    ): UIMessagePart.Reasoning? {
+        if (!includeReasoning) return null
+        return parts.filterIsInstance<UIMessagePart.Reasoning>().firstOrNull()
+    }
+
+    // 从 addAssistantMessages 抽出以降低嵌套深度；逻辑逐行搬移。
+    private fun JsonArrayBuilder.addToolResultMessages(
+        tools: List<UIMessagePart.Tool>,
+        supportInputModalities: List<Modality>,
+        retainedImages: Set<UIMessagePart.Image>,
+    ) {
+        // 紧跟 tool 结果消息: 同一批工具调用的结果必须全部连续输出, 中间不能
+        // 插入任何其他消息, 否则部分 provider 会报 "no tool output found for
+        // tool call" (issue #104). ChatCompletions 的 role:"tool" 内容必须始终
+        // 是纯字符串, 图片改为在本批全部结果之后统一以一条 role:"user" 消息带出。
+        val liftedImages = mutableListOf<Pair<UIMessagePart.Tool, UIMessagePart.Image>>()
+        tools.forEach { tool ->
+            add(buildJsonObject {
+                put("role", "tool")
+                put("tool_call_id", tool.toolCallId)
+                put("content", tool.toToolResultContent(supportInputModalities))
+            })
+            if (Modality.IMAGE in supportInputModalities) {
+                tool.output.filterIsInstance<UIMessagePart.Image>()
+                    .filter { it in retainedImages }
+                    .forEach { image -> liftedImages.add(tool to image) }
+            }
+        }
+        if (liftedImages.isNotEmpty()) {
+            add(buildLiftedImagesMessage(liftedImages))
+        }
+    }
+
+    // Image lift: ChatCompletions tool messages are text-only, so any
+    // UIMessagePart.Image returned by a tool would be invisible to a
+    // vision-capable model otherwise. Emit a single follow-up user message,
+    // after every tool result of this batch, that carries those images so
+    // the model actually sees them on its next turn (e.g. take_screenshot,
+    // take_photo, etc.), while keeping tool_call/tool_result pairing intact.
+    private fun buildLiftedImagesMessage(
+        liftedImages: List<Pair<UIMessagePart.Tool, UIMessagePart.Image>>,
+    ): JsonObject = buildJsonObject {
+        put("role", "user")
+        putJsonArray("content") {
+            liftedImages.forEach { (tool, image) ->
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", "[Tool ${tool.toolName} produced the image below.]")
+                })
+                add(buildJsonObject {
+                    image.encodeBase64().onSuccess { encodedImage ->
+                        put("type", "image_url")
+                        put("image_url", buildJsonObject {
+                            put("url", encodedImage.base64)
+                        })
+                    }.onFailure {
+                        put("type", "text")
+                        put("text", "(image encode failed: ${it.message})")
+                    }
+                })
+            }
+        }
+    }
+
+    private fun buildAssistantMessageJson(
+        contentParts: List<UIMessagePart>,
+        tools: List<UIMessagePart.Tool>,
+        reasoningPart: UIMessagePart.Reasoning?,
+        supportInputModalities: List<Modality>,
+        reasoningReplayFormat: ReasoningReplayFormat,
+        fillEmptyReasoningForDeepSeek: Boolean = false,
+        retainedImages: Set<UIMessagePart.Image>,
+    ): JsonObject? {
+        val hasUsableContent = contentParts.any { part ->
+            when (part) {
+                is UIMessagePart.Text -> part.text.isNotBlank()
+                is UIMessagePart.Image -> part.url.isNotBlank()
+                else -> false
+            }
+        }
+        val reasoningDetails = if (reasoningReplayFormat == ReasoningReplayFormat.OPENROUTER_DETAILS) {
+            reasoningPart?.metadataAs<OpenRouterReasoningMetadata>()?.reasoningDetails
+        } else {
+            null
+        }
+        val hasReasoning = !reasoningPart?.reasoning.isNullOrBlank() || !reasoningDetails.isNullOrEmpty()
+        if (!hasUsableContent && !hasReasoning && tools.isEmpty()) {
+            return null
+        }
+
+        return buildJsonObject {
+            put("role", "assistant")
+
+            // Mistral 不接受 reasoning_content 字段，思考内容要作为 content 里的 thinking 块回传
+            // https://docs.mistral.ai/capabilities/reasoning
+            val mistralThinking = if (hasReasoning &&
+                reasoningReplayFormat == ReasoningReplayFormat.MISTRAL_THINKING_CHUNK) {
+                reasoningPart?.reasoning.orEmpty()
+            } else {
+                null
+            }
+
+            // reasoning_content
+            if (hasReasoning && mistralThinking == null) {
+                if (!reasoningDetails.isNullOrEmpty()) {
+                    put("reasoning_details", reasoningDetails)
+                } else {
+                    put("reasoning_content", reasoningPart?.reasoning.orEmpty())
+                }
+            } else if (reasoningReplayFormat != ReasoningReplayFormat.MISTRAL_THINKING_CHUNK &&
+                fillEmptyReasoningForDeepSeek && tools.isNotEmpty()) {
+                // 格式守卫：DeepSeek 空串规则绝不能在 MISTRAL_THINKING_CHUNK 下生效——
+                // Mistral 拒绝 reasoning_content 字段本身（422），与有无思考无关。
+                // 两个开关正交：fillEmptyReasoningForDeepSeek 按 modelId 判定，
+                // reasoningReplayFormat 按 host 判定，只按其中一个守不住。
+                // DeepSeek thinking 模式硬性要求：带 tool_calls 的 assistant 消息在后续
+                // 请求中必须携带 reasoning_content，缺失直接 400。模型约 1/6 的工具轮
+                // 本就不返回 reasoning（无思考卡），此时必须补空串占位；该字段对
+                // 非 DeepSeek 供应商不发送，不影响其他模型。
+                put("reasoning_content", "")
+            }
+
+            // content
+            put("content", buildContentJson(contentParts, supportInputModalities, retainedImages, mistralThinking))
+
+            // tool_calls
+            if (tools.isNotEmpty()) {
+                put("tool_calls", buildToolCallsJson(tools))
+            }
+        }
+    }
+
+    // tool_calls 序列化：抽出以降低 buildAssistantMessageJson 的圈复杂度。
+    private fun buildToolCallsJson(tools: List<UIMessagePart.Tool>): JsonArray {
+        return buildJsonArray {
+            tools.forEach { tool ->
+                add(buildJsonObject {
+                    put("id", tool.toolCallId)
+                    put("type", "function")
+                    put("function", buildJsonObject {
+                        put("name", tool.toolName)
+                        // 使用 inputAsJson() 归一化，避免流式中断导致的残缺 JSON 被发送
+                        put("arguments", tool.inputAsJson().toString())
+                    })
+                    // Google OpenAI 兼容端点：首轮 functionCall 上的 thought_signature
+                    // 必须在同一个 tool_call 上原样回传（缺一个就整轮 400）。
+                    // 只在解析时确实拿到签名时才写该字段，其它供应商的请求体不受影响。
+                    tool.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { signature ->
+                            put("extra_content", buildJsonObject {
+                                put("google", buildJsonObject {
+                                    put("thought_signature", signature)
+                                })
+                            })
+                        }
+                })
+            }
+        }
+    }
+    // content 序列化：空 -> ""；单文本 -> 纯字符串；多部分 -> content blocks 数组。
+    // 与原内联写法产生的 JSON 一致，抽出以降低 buildAssistantMessageJson 的圈复杂度。
+    private fun buildContentJson(
+        contentParts: List<UIMessagePart>,
+        supportInputModalities: List<Modality>,
+        retainedImages: Set<UIMessagePart.Image>,
+        mistralThinking: String? = null,
+    ): JsonElement {
+        if (mistralThinking == null && contentParts.isEmpty()) {
+            return JsonPrimitive("")
+        }
+        if (mistralThinking == null && contentParts.size == 1 && contentParts[0] is UIMessagePart.Text) {
+            return JsonPrimitive((contentParts[0] as UIMessagePart.Text).text)
+        }
+        return buildJsonArray {
+            if (mistralThinking != null) {
+                add(buildJsonObject {
+                    put("type", "thinking")
+                    putJsonArray("thinking") {
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", mistralThinking)
+                        })
+                    }
+                })
+            }
+            contentParts.forEach { part ->
+                when (part) {
+                    is UIMessagePart.Text -> {
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", part.text)
+                        })
+                    }
+
+                    is UIMessagePart.Image -> {
+                        add(buildJsonObject {
+                            if (Modality.IMAGE !in supportInputModalities) {
+                                put("type", "text")
+                                put("text", IMAGE_UNSUPPORTED_PLACEHOLDER)
+                            } else if (part !in retainedImages) {
+                                put("type", "text")
+                                put("text", OMITTED_HISTORY_IMAGE_PLACEHOLDER)
+                            } else {
+                                part.encodeBase64().onSuccess { encodedImage ->
+                                    put("type", "image_url")
+                                    put("image_url", buildJsonObject {
+                                        put("url", encodedImage.base64)
+                                    })
+                                }.onFailure {
+                                    AppLogger.w(TAG, "failed to encode image to base64", it)
+                                    put("type", "text")
+                                    put("text", "")
+                                }
+                            }
+                        })
+                    }
+
+                    else -> {}
+                }
+            }
+        }
+    }
+
+    private fun JsonArrayBuilder.addNonAssistantMessage(
+        message: UIMessage,
+        openRouterCache: Boolean = false,
+        supportInputModalities: List<Modality>,
+        retainedImages: Set<UIMessagePart.Image>,
+    ) {
+        add(buildJsonObject {
+            put("role", JsonPrimitive(message.role.name.lowercase()))
+
+            val textParts = message.parts.filterIsInstance<UIMessagePart.Text>()
+            val allText = message.parts.isNotEmpty() && message.parts.all { it is UIMessagePart.Text }
+
+            if (message.role == MessageRole.SYSTEM && allText && openRouterCache && textParts.size >= 2) {
+                // Emit the system prompt as content blocks [stable, volatile] so the
+                // cache_control breakpoint can land on the stable (first) block; the
+                // volatile block after it does not bust the prefix hash.
+                putJsonArray("content") {
+                    // Append "\n" to every block but the last so the concatenated block
+                    // text equals the "\n"-joined non-caching form below (stable\nvolatile
+                    // either way); otherwise cache-on and cache-off send different prompts.
+                    textParts.forEachIndexed { index, part ->
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", if (index == textParts.lastIndex) part.text else "${part.text}\n")
+                        })
+                    }
+                }
+            } else if (message.role == MessageRole.SYSTEM && allText) {
+                // Non-caching path: join the stable+volatile parts into a single string,
+                // byte-identical to the combined system prompt other providers received.
+                put("content", textParts.joinToString("\n") { it.text })
+            } else if (message.parts.isOnlyTextPart()) {
+                put("content", message.parts.filterIsInstance<UIMessagePart.Text>().first().text)
+            } else {
+                putJsonArray("content") {
+                    message.parts.forEach { part ->
+                        when (part) {
+                            is UIMessagePart.Text -> {
+                                add(buildJsonObject {
+                                    put("type", "text")
+                                    put("text", part.text)
+                                })
+                            }
+
+                            is UIMessagePart.Image -> {
+                                add(buildJsonObject {
+                                    if (Modality.IMAGE !in supportInputModalities) {
+                                        put("type", "text")
+                                        put("text", IMAGE_UNSUPPORTED_PLACEHOLDER)
+                                    } else if (part !in retainedImages) {
+                                        put("type", "text")
+                                        put("text", OMITTED_HISTORY_IMAGE_PLACEHOLDER)
+                                    } else {
+                                        part.encodeBase64().onSuccess { encodedImage ->
+                                            put("type", "image_url")
+                                            put("image_url", buildJsonObject {
+                                                put("url", encodedImage.base64)
+                                            })
+                                        }.onFailure {
+                                            AppLogger.w(TAG, "failed to encode image to base64", it)
+                                            put("type", "text")
+                                            put("text", "")
+                                        }
+                                    }
+                                })
+                            }
+
+                            else -> {}
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun UIMessagePart.Tool.toToolResultContent(supportInputModalities: List<Modality>): JsonElement {
+        // ChatCompletions role:"tool" content must always be a plain string (issue #104):
+        // providers reject array content there. Images go out separately as a lifted
+        // role:"user" message (see addAssistantMessages), so here they only leave a
+        // truthful placeholder pointing at that follow-up message.
+        val supportsImageInput = Modality.IMAGE in supportInputModalities
+        return JsonPrimitive(output.mapNotNull { part ->
+            when (part) {
+                is UIMessagePart.Text -> part.text
+                is UIMessagePart.Image -> if (supportsImageInput) {
+                    "[Image output attached in the following user message]"
+                } else {
+                    "[Image output omitted: current model does not support image input]"
+                }
+                else -> null
+            }
+        }.joinToString("\n"))
+    }
+
+}
+
+/** 历史 assistant 消息里的思考内容按什么格式回传给接口 */
+internal enum class ReasoningReplayFormat {
+    /** 通用的 reasoning_content 字段 */
+    REASONING_CONTENT,
+
+    /** OpenRouter 的 reasoning_details（没有时退回 reasoning_content） */
+    OPENROUTER_DETAILS,
+
+    /** Mistral 的 content thinking 块 */
+    MISTRAL_THINKING_CHUNK,
+}
